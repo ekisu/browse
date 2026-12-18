@@ -34,7 +34,7 @@ const META_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
 const SKILLS: &str = "io.modelcontextprotocol/skills";
 const SKILL_URI: &str = "skill://browse/SKILL.md";
 const SKILL_DESCRIPTION: &str = "How to drive the user's real browser with browse's tools: tabs, snapshot refs, verifying each step, when to hand a login to the user and closing tabs. Read it before using browse's tools.";
-/// MCP Events (SEP-3415, 2026-07-28): push notifications when a non-blocking handoff finishes.
+/// MCP Events (SEP-3415, 2026-07-28): push notifications for handoffs and page listeners.
 const EVENTS: &str = "io.modelcontextprotocol/events";
 const SUBSCRIPTION_ID: &str = "io.modelcontextprotocol/subscriptionId";
 const HANDOFF_EVENT: &str = "handoff.finished";
@@ -282,6 +282,18 @@ fn capabilities(tools: Value, skills: bool, events: bool) -> Value {
     Value::Object(caps)
 }
 
+fn lifecycle_event(name: &str, description: &str) -> Value {
+    json!({
+        "name": name, "description": description, "delivery": ["push"],
+        "inputSchema": {"type":"object", "properties":{
+            "subscriptionId":{"type":"string","minLength":1}, "tab":{"type":"integer"}
+        }, "required":["subscriptionId"], "additionalProperties":false},
+        "payloadSchema":{"type":"object","properties":{
+            "subscriptionId":{"type":"string"}, "tab":{"type":["integer","null"]}, "reason":{"type":"string"}
+        }, "required":["subscriptionId","tab","reason"], "additionalProperties":false}
+    })
+}
+
 fn events_list() -> Value {
     json!({
         "events": [{
@@ -316,11 +328,14 @@ fn events_list() -> Value {
             "payloadSchema": { "type":"object", "properties":{
                 "subscriptionId":{"type":"string"}, "tab":{"type":"integer"}, "data":{}
             }, "required":["subscriptionId","tab","data"], "additionalProperties":false }
-        }],
+        },
+        lifecycle_event("subscription.invalidated", "The document, debugger or relay context was lost. Inspect the tab before explicitly subscribing again."),
+        lifecycle_event("subscription.closed", "A page listener ended because the tab closed, the TTL elapsed, it fired once or it was cancelled.")],
     })
 }
 
 struct StreamRequest {
+    name: String,
     page: bool,
     tab: Option<i64>,
     handoff_id: Option<String>,
@@ -363,7 +378,7 @@ fn parse_stream_params(params: &Value) -> Result<StreamRequest, (i64, String)> {
     let Some(name) = params.get("name").and_then(Value::as_str) else {
         return Err((-32602, "name is required".into()));
     };
-    let page = name == "page.event";
+    let page = matches!(name, "page.event" | "subscription.invalidated" | "subscription.closed");
     if !page && name != HANDOFF_EVENT {
         return Err((-32023, format!("Unknown event type: {name}")));
     }
@@ -404,7 +419,7 @@ fn parse_stream_params(params: &Value) -> Result<StreamRequest, (i64, String)> {
         },
     };
     if page && handoff_id.is_none() { return Err((-32602, "subscriptionId required".into())); }
-    Ok(StreamRequest { page, tab, handoff_id, cursor, max_age_ms })
+    Ok(StreamRequest { name: name.to_owned(), page, tab, handoff_id, cursor, max_age_ms })
 }
 
 fn spawn_event_stream(out: Arc<Mutex<std::io::Stdout>>, running: Arc<Running>, id: Value, req: StreamRequest) {
@@ -449,7 +464,7 @@ fn run_event_stream(out: &Mutex<std::io::Stdout>, cancelled: &AtomicBool, id: &V
             if !write_stream(out, cancelled, &msg) {
                 return None;
             }
-            if !req.page && req.handoff_id.is_some() {
+            if req.name != "page.event" && req.handoff_id.is_some() {
                 write_stream(out, cancelled, &json!({ "jsonrpc": "2.0", "id": id, "result": { "resultType": "complete" } }));
                 return Some(true);
             }
@@ -474,8 +489,14 @@ fn run_event_stream(out: &Mutex<std::io::Stdout>, cancelled: &AtomicBool, id: &V
     };
     let mut cursor = initial["cursor"].as_str().unwrap_or_default().to_string();
     let truncated = initial["truncated"].as_bool().unwrap_or(false);
-    let initial_events = initial["events"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-    let active_cursor = active_cursor_for(initial_events, &cursor);
+    // Filter on the relay envelope, never on data supplied by a page. A busy
+    // page.event stream must not postpone heartbeats on the lifecycle streams.
+    let selected = |response: &Value| -> Vec<Value> {
+        response["events"].as_array().into_iter().flatten()
+            .filter(|event| event["name"] == req.name).cloned().collect()
+    };
+    let initial_events = selected(&initial);
+    let active_cursor = active_cursor_for(&initial_events, &cursor);
     let active = json!({
         "jsonrpc": "2.0",
         "method": "notifications/events/active",
@@ -491,7 +512,7 @@ fn run_event_stream(out: &Mutex<std::io::Stdout>, cancelled: &AtomicBool, id: &V
     }
     let mut last_sent = Instant::now();
     if !initial_events.is_empty() {
-        match emit_events(initial_events) {
+        match emit_events(&initial_events) {
             None | Some(true) => return,
             Some(false) => last_sent = Instant::now(),
         }
@@ -521,9 +542,9 @@ fn run_event_stream(out: &Mutex<std::io::Stdout>, cancelled: &AtomicBool, id: &V
         if let Some(next) = poll["cursor"].as_str() {
             cursor = next.to_string();
         }
-        let poll_events = poll["events"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        let poll_events = selected(&poll);
         if poll["truncated"].as_bool().unwrap_or(false) {
-            let active_cursor = active_cursor_for(poll_events, &cursor);
+            let active_cursor = active_cursor_for(&poll_events, &cursor);
             let resumed = json!({
                 "jsonrpc": "2.0",
                 "method": "notifications/events/active",
@@ -540,7 +561,7 @@ fn run_event_stream(out: &Mutex<std::io::Stdout>, cancelled: &AtomicBool, id: &V
             last_sent = Instant::now();
         }
         if !poll_events.is_empty() {
-            match emit_events(poll_events) {
+            match emit_events(&poll_events) {
                 None | Some(true) => return,
                 Some(false) => {
                     last_sent = Instant::now();

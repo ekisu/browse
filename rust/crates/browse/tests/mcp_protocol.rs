@@ -568,7 +568,9 @@ fn mcp_events_streams_non_blocking_handoff_end_to_end() {
     let listed = mcp.request("events/list", json!({ "_meta": meta }));
     assert_eq!(listed["resultType"], "complete", "{listed}");
     let events = listed["events"].as_array().expect("events array");
-    assert_eq!(events.len(), 2, "{listed}");
+    assert_eq!(events.len(), 4, "{listed}");
+    assert_eq!(events[2]["name"], "subscription.invalidated");
+    assert_eq!(events[3]["name"], "subscription.closed");
     assert_eq!(events[1]["name"], "page.event");
     assert_eq!(events[0]["name"], "handoff.finished");
     assert_eq!(events[0]["delivery"], json!(["push"]));
@@ -613,6 +615,40 @@ fn mcp_events_streams_non_blocking_handoff_end_to_end() {
     let complete = mcp.read_message();
     assert_eq!(complete["id"],stream);
     assert_eq!(complete["result"]["resultType"],"complete");
+    let closed = mcp.send_request("events/stream", json!({
+        "name":"subscription.closed","arguments":{"subscriptionId":sid},"_meta":meta
+    }));
+    assert_eq!(mcp.read_message()["method"], "notifications/events/active");
+    assert_eq!(mcp.read_message()["params"]["data"]["reason"], "completed");
+    assert_eq!(mcp.read_message()["id"], closed);
+
+    // The listener belongs to the relay. A second MCP process gets the original
+    // binding without evaluating the script again.
+    let mut creator = Mcp::start(&home, port);
+    let persistent = text(&creator.request("tools/call", json!({
+        "name":"subscribe","arguments":{"tab":tab,"event":"click","selector":".confirm"},"_meta":meta
+    })));
+    let live_id = persistent["subscriptionId"].as_str().unwrap();
+    assert!(creator.close_stdin_and_wait(Duration::from_secs(3)).success());
+    let invalid = mcp.send_request("events/stream",json!({
+        "name":"subscription.invalidated","arguments":{"subscriptionId":live_id},"_meta":meta
+    }));
+    assert_eq!(mcp.read_message()["method"], "notifications/events/active");
+    ext_tx.send(json!({"method":"debugger.event","params":{
+        "tabId":tab,"method":"Page.frameNavigated","params":{"frame":{"id":"main","url":"about:blank"}}
+    }})).unwrap();
+    let lost = mcp.read_message();
+    assert_eq!(lost["params"]["data"]["reason"],"navigation","{lost}");
+    assert_eq!(mcp.read_message()["id"],invalid);
+
+    // A subscription from a different relay epoch is invalid even without a cursor.
+    let stale = "0".repeat(64);
+    let restart = mcp.send_request("events/stream",json!({
+        "name":"subscription.invalidated","arguments":{"subscriptionId":stale},"_meta":meta
+    }));
+    assert_eq!(mcp.read_message()["method"],"notifications/events/active");
+    assert_eq!(mcp.read_message()["params"]["data"]["reason"],"relay-restarted");
+    assert_eq!(mcp.read_message()["id"],restart);
     let started = text(&mcp.request(
         "tools/call",
         json!({

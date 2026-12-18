@@ -986,7 +986,7 @@ pub(crate) async fn sweep_clients(relay: &Arc<Relay>) {
         let mut st = relay.st();
         let mut alive = HashMap::new();
         let mut alive = |pid: u32| *alive.entry(pid).or_insert_with(|| browse_core::sys::process_alive(pid));
-        let mut dead: Vec<u32> = st.calls.running.values().filter_map(|c| c.pid).chain(st.handoffs.values().filter_map(|h| h.pid)).chain(st.page_listeners.values().filter_map(|l| l.pid)).filter(|pid| !alive(*pid)).collect();
+        let mut dead: Vec<u32> = st.calls.running.values().filter_map(|c| c.pid).chain(st.handoffs.values().filter_map(|h| h.pid)).filter(|pid| !alive(*pid)).collect();
         dead.sort();
         dead.dedup();
         st.calls.clients.retain(|pid| alive(*pid));
@@ -997,7 +997,6 @@ pub(crate) async fn sweep_clients(relay: &Arc<Relay>) {
         let stopped = relay.stop_calls_where(&message, |call| call.pid == Some(pid));
         rlog!("client.gone", pid = pid, calls = stopped);
         relay.finish_client_handoffs(pid);
-        relay.st().page_listeners.retain(|_, l| l.pid != Some(pid));
     }
 }
 

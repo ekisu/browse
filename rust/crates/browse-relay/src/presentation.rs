@@ -437,7 +437,7 @@ impl Relay {
             let event = crate::relay::RelayEvent {
                 seq,
                 cursor: format_handoff_cursor(&self.instance_id, seq),
-                event_id: format!("{}-{}-{seq}", if matches!(payload, crate::relay::EventPayload::Page(_)) { "page" } else { "handoff" }, self.instance_id),
+                event_id: format!("{}-{}-{seq}", if matches!(payload, crate::relay::EventPayload::Handoff(_)) { "handoff" } else { "page" }, self.instance_id),
                 source_id,
                 tab,
                 payload,
@@ -506,7 +506,7 @@ impl Relay {
         let wait_ms = wait_ms.min(25_000);
         let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
         let matches = |event: &crate::relay::RelayEvent| {
-            matches!(event.payload, crate::relay::EventPayload::Page(_)) == page && source_id.is_none_or(|id| event.source_id == id) && tab.is_none_or(|t| event.tab == t)
+            matches!(event.payload, crate::relay::EventPayload::Handoff(_)) != page && source_id.is_none_or(|id| event.source_id == id) && tab.is_none_or(|t| event.tab == t)
         };
         let within_age = |event: &crate::relay::RelayEvent, now_ms: u64| match max_age_ms {
             None => true,
@@ -521,6 +521,25 @@ impl Relay {
                 "events": events,
             })
         };
+
+        // A subscription carries its originating relay epoch. No expression, DOM
+        // state or listener registry needs to be recovered from disk on restart.
+        if page && let Some(id) = source_id
+            && id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())
+            && !id.starts_with(&self.instance_id)
+        {
+            let next = format_handoff_cursor(&self.instance_id, self.st().handoff_event_seq);
+            let mut events = Vec::new();
+            if cursor.is_none_or(|(instance, _)| instance != self.instance_id) {
+                events.push(json!({
+                    "name": "subscription.invalidated",
+                    "eventId": format!("relay-restarted-{id}"),
+                    "timestamp": self.started_at, "cursor": next,
+                    "data": {"subscriptionId": id, "reason": "relay-restarted", "tab": tab},
+                }));
+            }
+            return json!({"events":events, "ended":true, "truncated":true, "cursor":next});
+        }
 
         // A cursor from another relay instance is always stale: reply immediately with truncated: true and retained matches.
         if let Some((inst, _)) = cursor

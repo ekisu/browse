@@ -352,17 +352,32 @@ pub struct RelayEvent {
 pub enum EventPayload {
     Handoff(String),
     Page(Value),
+    Invalidated(&'static str),
+    Closed(&'static str),
+}
+
+impl EventPayload {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Page(_) => "page.event",
+            Self::Handoff(_) => "handoff.finished",
+            Self::Invalidated(_) => "subscription.invalidated",
+            Self::Closed(_) => "subscription.closed",
+        }
+    }
 }
 
 impl RelayEvent {
     pub fn to_json(&self) -> Value {
         json!({
             "eventId": self.event_id,
-            "name": if matches!(self.payload, EventPayload::Page(_)) { "page.event" } else { "handoff.finished" },
+            "name": self.payload.name(),
             "timestamp": self.timestamp,
             "cursor": self.cursor,
             "data": match &self.payload {
                 EventPayload::Handoff(outcome) => json!({"handoffId": self.source_id, "tab": self.tab, "outcome": outcome}),
+                EventPayload::Invalidated(reason) | EventPayload::Closed(reason) =>
+                    json!({"subscriptionId": self.source_id, "tab": self.tab, "reason": reason}),
                 EventPayload::Page(data) => json!({"subscriptionId": self.source_id, "tab": self.tab, "data": data}),
             },
         })

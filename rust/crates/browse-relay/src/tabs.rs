@@ -386,7 +386,9 @@ impl Relay {
     pub fn remove_tab(self: &Arc<Self>, tab: i64, options: Release, reason: &str) {
         let removed = {
             let mut st = self.st();
-            st.page_listeners.retain(|_, l| l.tab != tab);
+            crate::page_events::stop_tab(&mut st, tab, matches!(reason,
+                "tab-closed" | "target-closed" | "closed" | "closed-while-away" | "target-missing" | "idle" | "released" | "released-by-user"
+            ));
             let removed = st.tabs.remove(&tab);
             st.presented.remove(&tab);
             if let Some(direct) = removed.as_ref().and_then(Tab::direct) {
@@ -1073,11 +1075,11 @@ impl Relay {
             }
             return;
         }
-        self.st().page_listeners.retain(|_, l| l.tab != tab);
         let reason = params.get("reason").and_then(Value::as_str).unwrap_or("");
         if self.st().tabs.get(&tab).is_none_or(|t| t.closing) {
             return;
         }
+        crate::page_events::stop_tab(&mut self.st(), tab, reason == "canceled_by_user");
         match reason {
             "target_closed" => {
                 let renewed = params.get("reattached") == Some(&Value::Bool(true));

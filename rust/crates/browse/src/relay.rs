@@ -419,7 +419,7 @@ pub fn cancel(key: &str) -> anyhow::Result<()> {
 /// One event for hosts that dispatch background command completion to a session.
 /// Wait on relay notifications, without running any additional script in the tab.
 pub fn wait_page(args: &[String]) -> anyhow::Result<i32> {
-    let Some(id) = args.first().filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())) else {
+    let Some(id) = args.first().filter(|s| matches!(s.len(), 32 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())) else {
         anyhow::bail!("Usage: browse wait-page <subscriptionId> [cursor]");
     };
     let mut cursor = args.get(1).cloned();
@@ -428,7 +428,7 @@ pub fn wait_page(args: &[String]) -> anyhow::Result<i32> {
     }
     loop {
         let response = poll_events(true, cursor.as_deref(), Some(id), None, None, 25_000)?;
-        if let Some(event) = response["events"].get(0) {
+        if let Some(event) = response["events"].as_array().and_then(|events| events.iter().find(|e| e["name"] == "page.event")) {
             println!("{}", serde_json::json!({"event":event,"truncated":response["truncated"]}));
             return Ok(0);
         }
