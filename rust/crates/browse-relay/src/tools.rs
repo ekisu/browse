@@ -507,6 +507,8 @@ pub fn tools() -> Vec<Arc<dyn Tool>> {
         Arc::new(StatusTool),
         Arc::new(TabsTool),
         Arc::new(HandoffTool),
+        Arc::new(crate::page_events::Subscribe),
+        Arc::new(crate::page_events::Unsubscribe),
         Arc::new(DemonstrateTool),
         Arc::new(SettingsTool),
     ]

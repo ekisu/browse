@@ -566,7 +566,8 @@ async fn answer(relay: Arc<Relay>, peer: SocketAddr, request: &mut Request<Incom
             rlog!("tool.cancel", stopped = stopped);
             json_response(StatusCode::OK, &json!({ "stopped": stopped }))
         }
-        ("GET", "/events/handoff") => {
+        ("GET", path @ ("/events/handoff" | "/events/page")) => {
+            let page = path == "/events/page";
             let mut cursor: Option<(String, u64)> = None;
             let mut handoff_id: Option<String> = None;
             let mut tab: Option<i64> = None;
@@ -578,7 +579,7 @@ async fn answer(relay: Arc<Relay>, peer: SocketAddr, request: &mut Request<Incom
                         Some((instance, seq)) => cursor = Some((instance.to_string(), seq)),
                         None => return finish(json_response(StatusCode::BAD_REQUEST, &json!({ "error": format!("Invalid cursor: {v}"), "code": "invalid-request" }))),
                     },
-                    "handoffId" if !v.is_empty() => handoff_id = Some(v.into_owned()),
+                    key if key == (if page { "subscriptionId" } else { "handoffId" }) && !v.is_empty() => handoff_id = Some(v.into_owned()),
                     "tab" if !v.is_empty() => match v.parse::<i64>() {
                         Ok(id) => tab = Some(id),
                         Err(_) => return finish(json_response(StatusCode::BAD_REQUEST, &json!({ "error": format!("Invalid tab: {v}"), "code": "invalid-request" }))),
@@ -595,7 +596,12 @@ async fn answer(relay: Arc<Relay>, peer: SocketAddr, request: &mut Request<Incom
                 }
             }
             let cursor_ref = cursor.as_ref().map(|(inst, seq)| (inst.as_str(), *seq));
-            let payload = relay.poll_handoff_events(cursor_ref, handoff_id.as_deref(), tab, max_age_ms, wait_ms).await;
+            let payload = if page {
+                let Some(id) = handoff_id else { return finish(json_response(StatusCode::BAD_REQUEST, &json!({"error":"subscriptionId required"}))) };
+                relay.poll_events(true, cursor_ref, Some(&id), tab, max_age_ms, wait_ms).await
+            } else {
+                relay.poll_handoff_events(cursor_ref, handoff_id.as_deref(), tab, max_age_ms, wait_ms).await
+            };
             json_response(StatusCode::OK, &payload)
         }
         // An old MCP server checks the extension before each browser call, and this relay's answer doesn't decode there.
@@ -980,7 +986,7 @@ pub(crate) async fn sweep_clients(relay: &Arc<Relay>) {
         let mut st = relay.st();
         let mut alive = HashMap::new();
         let mut alive = |pid: u32| *alive.entry(pid).or_insert_with(|| browse_core::sys::process_alive(pid));
-        let mut dead: Vec<u32> = st.calls.running.values().filter_map(|c| c.pid).chain(st.handoffs.values().filter_map(|h| h.pid)).filter(|pid| !alive(*pid)).collect();
+        let mut dead: Vec<u32> = st.calls.running.values().filter_map(|c| c.pid).chain(st.handoffs.values().filter_map(|h| h.pid)).chain(st.page_listeners.values().filter_map(|l| l.pid)).filter(|pid| !alive(*pid)).collect();
         dead.sort();
         dead.dedup();
         st.calls.clients.retain(|pid| alive(*pid));
@@ -991,6 +997,7 @@ pub(crate) async fn sweep_clients(relay: &Arc<Relay>) {
         let stopped = relay.stop_calls_where(&message, |call| call.pid == Some(pid));
         rlog!("client.gone", pid = pid, calls = stopped);
         relay.finish_client_handoffs(pid);
+        relay.st().page_listeners.retain(|_, l| l.pid != Some(pid));
     }
 }
 

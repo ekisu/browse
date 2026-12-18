@@ -217,7 +217,7 @@ async fn handoff_emits_at_most_one_terminal_event_under_concurrent_finish_and_ti
         let _ = finisher.await;
         eventually("handoff settles", || !relay.st().handoffs.contains_key(&tab)).await;
         tokio::time::sleep(Duration::from_millis(15)).await;
-        let matching: Vec<_> = relay.st().handoff_events.iter().filter(|e| e.handoff_id == started.id).cloned().collect();
+        let matching: Vec<_> = relay.st().handoff_events.iter().filter(|e| e.source_id == started.id).cloned().collect();
         assert_eq!(matching.len(), 1, "expected exactly 1 terminal event for {}, got {matching:?}", started.id);
     }
 }

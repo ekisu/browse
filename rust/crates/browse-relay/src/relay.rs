@@ -333,32 +333,37 @@ pub struct GoneTab {
 /// How many gone tabs are remembered.
 const GONE_KEPT: usize = 64;
 
-/// How many finished-handoff events are retained for cursor/replay queries.
+/// How many relay events are retained for cursor/replay queries.
 pub(crate) const HANDOFF_EVENT_CAP: usize = 256;
 
 #[derive(Debug, Clone, Serialize)]
-pub struct HandoffEvent {
+pub struct RelayEvent {
     pub seq: u64,
     pub cursor: String,
     pub event_id: String,
-    pub handoff_id: String,
+    pub source_id: String,
     pub tab: i64,
-    pub outcome: String,
+    pub payload: EventPayload,
     pub recorded_at_ms: u64,
     pub timestamp: String,
 }
 
-impl HandoffEvent {
+#[derive(Debug, Clone, Serialize)]
+pub enum EventPayload {
+    Handoff(String),
+    Page(Value),
+}
+
+impl RelayEvent {
     pub fn to_json(&self) -> Value {
         json!({
             "eventId": self.event_id,
-            "name": "handoff.finished",
+            "name": if matches!(self.payload, EventPayload::Page(_)) { "page.event" } else { "handoff.finished" },
             "timestamp": self.timestamp,
             "cursor": self.cursor,
-            "data": {
-                "handoffId": self.handoff_id,
-                "tab": self.tab,
-                "outcome": self.outcome,
+            "data": match &self.payload {
+                EventPayload::Handoff(outcome) => json!({"handoffId": self.source_id, "tab": self.tab, "outcome": outcome}),
+                EventPayload::Page(data) => json!({"subscriptionId": self.source_id, "tab": self.tab, "data": data}),
             },
         })
     }
@@ -551,10 +556,11 @@ pub struct State {
     pub calls: CallTracker,
     /// One handoff per tab.
     pub handoffs: HashMap<i64, Handoff>,
-    /// Monotonic sequence number for finished handoff events (0 = none emitted yet).
+    /// Monotonic sequence number for relay events (0 = none emitted yet).
     pub handoff_event_seq: u64,
-    /// Bounded ring buffer of finished handoff events (cap HANDOFF_EVENT_CAP).
-    pub handoff_events: VecDeque<HandoffEvent>,
+    /// Active Chromium listeners, keyed by a random capability.
+    pub(crate) page_listeners: HashMap<String, crate::page_events::Listener>,
+    pub handoff_events: VecDeque<RelayEvent>,
     /// Tabs of a browser that disconnected, by target id, until it reconnects.
     pub reconnect_owners: HashMap<String, KnownOwner>,
     /// Agent tabs from the registry of the relay before this one, by target id, until their browser announces them.
@@ -1039,6 +1045,7 @@ impl Relay {
                 calls: CallTracker::default(),
                 handoffs: HashMap::new(),
                 handoff_event_seq: 0,
+                page_listeners: HashMap::new(),
                 handoff_events: VecDeque::new(),
                 reconnect_owners: HashMap::new(),
                 restorable: HashMap::new(),

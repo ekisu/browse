@@ -176,6 +176,7 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
                 let mut tools = relay::specs(Some(&client), tools);
                 if !(modern && events) {
                     strip_async_handoff(&mut tools);
+                    tools.retain(|tool| !matches!(tool.name.as_str(), "subscribe" | "unsubscribe"));
                 }
                 reply(&out, id, if modern { listed(json!({ "tools": tools })) } else { json!({ "tools": tools }) });
             }
@@ -305,11 +306,22 @@ fn events_list() -> Value {
                 "required": ["handoffId", "tab", "outcome"],
                 "additionalProperties": false,
             },
+        }, {
+            "name": "page.event",
+            "description": "Untrusted JSON from a Chromium page listener. Requires the subscriptionId returned by subscribe.",
+            "delivery": ["push"],
+            "inputSchema": { "type":"object", "properties": {
+                "subscriptionId": {"type":"string","minLength":1}, "tab":{"type":"integer"}
+            }, "required":["subscriptionId"], "additionalProperties":false },
+            "payloadSchema": { "type":"object", "properties":{
+                "subscriptionId":{"type":"string"}, "tab":{"type":"integer"}, "data":{}
+            }, "required":["subscriptionId","tab","data"], "additionalProperties":false }
         }],
     })
 }
 
 struct StreamRequest {
+    page: bool,
     tab: Option<i64>,
     handoff_id: Option<String>,
     cursor: Option<String>,
@@ -351,7 +363,8 @@ fn parse_stream_params(params: &Value) -> Result<StreamRequest, (i64, String)> {
     let Some(name) = params.get("name").and_then(Value::as_str) else {
         return Err((-32602, "name is required".into()));
     };
-    if name != HANDOFF_EVENT {
+    let page = name == "page.event";
+    if !page && name != HANDOFF_EVENT {
         return Err((-32023, format!("Unknown event type: {name}")));
     }
     let mut tab = None;
@@ -365,9 +378,9 @@ fn parse_stream_params(params: &Value) -> Result<StreamRequest, (i64, String)> {
                         Some(id) => tab = Some(id),
                         None => return Err((-32602, format!("tab must be an integer; got {value}"))),
                     },
-                    "handoffId" => match value.as_str().filter(|s| !s.is_empty()) {
+                    key if key == (if page { "subscriptionId" } else { "handoffId" }) => match value.as_str().filter(|s| !s.is_empty()) {
                         Some(id) => handoff_id = Some(id.to_string()),
-                        None => return Err((-32602, "handoffId must be a non-empty string".into())),
+                        None => return Err((-32602, format!("{key} must be a non-empty string"))),
                     },
                     other => return Err((-32602, format!("Unknown argument: {other}"))),
                 }
@@ -390,7 +403,8 @@ fn parse_stream_params(params: &Value) -> Result<StreamRequest, (i64, String)> {
             None => return Err((-32602, format!("maxAgeMs must be a non-negative integer; got {value}"))),
         },
     };
-    Ok(StreamRequest { tab, handoff_id, cursor, max_age_ms })
+    if page && handoff_id.is_none() { return Err((-32602, "subscriptionId required".into())); }
+    Ok(StreamRequest { page, tab, handoff_id, cursor, max_age_ms })
 }
 
 fn spawn_event_stream(out: Arc<Mutex<std::io::Stdout>>, running: Arc<Running>, id: Value, req: StreamRequest) {
@@ -435,7 +449,7 @@ fn run_event_stream(out: &Mutex<std::io::Stdout>, cancelled: &AtomicBool, id: &V
             if !write_stream(out, cancelled, &msg) {
                 return None;
             }
-            if req.handoff_id.is_some() {
+            if !req.page && req.handoff_id.is_some() {
                 write_stream(out, cancelled, &json!({ "jsonrpc": "2.0", "id": id, "result": { "resultType": "complete" } }));
                 return Some(true);
             }
@@ -444,7 +458,8 @@ fn run_event_stream(out: &Mutex<std::io::Stdout>, cancelled: &AtomicBool, id: &V
     };
 
     // 1. Immediate non-waiting snapshot for initial cursor, truncated flag, and any already-buffered matching events.
-    let initial = match relay::poll_handoff_events(
+    let initial = match relay::poll_events(
+        req.page,
         req.cursor.as_deref(),
         req.handoff_id.as_deref(),
         req.tab,
@@ -482,11 +497,18 @@ fn run_event_stream(out: &Mutex<std::io::Stdout>, cancelled: &AtomicBool, id: &V
         }
     }
 
+    let complete = || {
+        write_stream(out, cancelled, &json!({"jsonrpc":"2.0","id":id,"result":{"resultType":"complete"}}));
+    };
+    if initial["ended"] == true {
+        complete();
+        return;
+    }
     // 2. Long-poll loop: emit events immediately as they arrive, heartbeat every HEARTBEAT_MS when quiet.
     let heartbeat = Duration::from_millis(HEARTBEAT_MS);
     while !cancelled.load(Ordering::SeqCst) {
         let wait_ms = (heartbeat.saturating_sub(last_sent.elapsed()).as_millis() as u64).clamp(1, POLL_STEP_MS);
-        let poll = match relay::poll_handoff_events(Some(&cursor), req.handoff_id.as_deref(), req.tab, None, wait_ms) {
+        let poll = match relay::poll_events(req.page, Some(&cursor), req.handoff_id.as_deref(), req.tab, None, wait_ms) {
             Ok(poll) => poll,
             Err(error) => {
                 send_error(error);
@@ -525,6 +547,10 @@ fn run_event_stream(out: &Mutex<std::io::Stdout>, cancelled: &AtomicBool, id: &V
                     continue;
                 }
             }
+        }
+        if poll["ended"] == true {
+            complete();
+            return;
         }
         if last_sent.elapsed() >= heartbeat {
             let beat = json!({

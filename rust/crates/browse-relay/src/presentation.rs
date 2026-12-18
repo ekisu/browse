@@ -424,19 +424,23 @@ impl Relay {
     }
 
     /// Records a finished handoff event in the bounded ring buffer and wakes long-polling readers to inspect it in order.
-    pub(crate) fn record_handoff_event(&self, handoff_id: String, tab: i64, outcome: &str) -> crate::relay::HandoffEvent {
+    pub(crate) fn record_handoff_event(&self, handoff_id: String, tab: i64, outcome: &str) -> crate::relay::RelayEvent {
+        self.record_event(handoff_id, tab, crate::relay::EventPayload::Handoff(outcome.into()))
+    }
+
+    pub(crate) fn record_event(&self, source_id: String, tab: i64, payload: crate::relay::EventPayload) -> crate::relay::RelayEvent {
         let event = {
             let mut st = self.st();
             st.handoff_event_seq += 1;
             let seq = st.handoff_event_seq;
             let recorded_at_ms = browse_core::time::now_ms();
-            let event = crate::relay::HandoffEvent {
+            let event = crate::relay::RelayEvent {
                 seq,
                 cursor: format_handoff_cursor(&self.instance_id, seq),
-                event_id: format!("handoff-{}-{seq}", self.instance_id),
-                handoff_id,
+                event_id: format!("{}-{}-{seq}", if matches!(payload, crate::relay::EventPayload::Page(_)) { "page" } else { "handoff" }, self.instance_id),
+                source_id,
                 tab,
-                outcome: outcome.to_string(),
+                payload,
                 recorded_at_ms,
                 timestamp: browse_core::time::iso(recorded_at_ms),
             };
@@ -493,18 +497,24 @@ impl Relay {
         max_age_ms: Option<u64>,
         wait_ms: u64,
     ) -> Value {
+        self.poll_events(false, cursor, handoff_id, tab, max_age_ms, wait_ms).await
+    }
+
+    pub(crate) async fn poll_events(
+        &self, page: bool, cursor: Option<(&str, u64)>, source_id: Option<&str>, tab: Option<i64>, max_age_ms: Option<u64>, wait_ms: u64,
+    ) -> Value {
         let wait_ms = wait_ms.min(25_000);
         let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
-        let matches = |event: &crate::relay::HandoffEvent| {
-            handoff_id.is_none_or(|id| event.handoff_id == id) && tab.is_none_or(|t| event.tab == t)
+        let matches = |event: &crate::relay::RelayEvent| {
+            matches!(event.payload, crate::relay::EventPayload::Page(_)) == page && source_id.is_none_or(|id| event.source_id == id) && tab.is_none_or(|t| event.tab == t)
         };
-        let within_age = |event: &crate::relay::HandoffEvent, now_ms: u64| match max_age_ms {
+        let within_age = |event: &crate::relay::RelayEvent, now_ms: u64| match max_age_ms {
             None => true,
             Some(0) => false,
             Some(limit) => now_ms.saturating_sub(event.recorded_at_ms) <= limit,
         };
-        let reply = |latest: u64, truncated: bool, events: Vec<crate::relay::HandoffEvent>| {
-            let events: Vec<Value> = events.iter().map(crate::relay::HandoffEvent::to_json).collect();
+        let reply = |latest: u64, truncated: bool, events: Vec<crate::relay::RelayEvent>| {
+            let events: Vec<Value> = events.iter().map(crate::relay::RelayEvent::to_json).collect();
             json!({
                 "cursor": format_handoff_cursor(&self.instance_id, latest),
                 "truncated": truncated,
@@ -530,7 +540,7 @@ impl Relay {
             tokio::pin!(woken);
             woken.as_mut().enable();
 
-            let (latest, truncated, matched) = {
+            let (latest, truncated, matched, ended) = {
                 let st = self.st();
                 let now_ms = browse_core::time::now_ms();
                 let latest = st.handoff_event_seq;
@@ -540,8 +550,8 @@ impl Relay {
                     None => (0, false),
                 };
                 let mut matched = Vec::new();
-                // Without a cursor, only replay an explicit handoffId so a 0 ms race after handoff(wait: false) never misses.
-                if after.is_some_and(|c| c <= latest) || (after.is_none() && handoff_id.is_some()) {
+                // Replay scoped events even when delivery raced the stream opening.
+                if after.is_some_and(|c| c <= latest) || (after.is_none() && source_id.is_some()) {
                     for event in st.handoff_events.iter().filter(|e| e.seq > min_seq && matches(e)) {
                         if !apply_age || within_age(event, now_ms) {
                             matched.push(event.clone());
@@ -550,11 +560,17 @@ impl Relay {
                         }
                     }
                 }
-                (latest, truncated, matched)
+                let ended = page && source_id.is_some_and(|id| !st.page_listeners.contains_key(id));
+                (latest, truncated, matched, ended)
             };
             after = Some(latest);
             apply_age = false;
 
+            if ended {
+                let mut result = reply(latest, truncated, matched);
+                result["ended"] = true.into();
+                return result;
+            }
             if !matched.is_empty() || truncated || wait_ms == 0 || tokio::time::Instant::now() >= deadline {
                 return reply(latest, truncated, matched);
             }
@@ -573,7 +589,7 @@ impl Relay {
     }
 
     /// Registers a handoff, shows the card (failing synchronously if `pageStatus.set` fails on an extension tab), and
-    /// spawns the lifecycle task that awaits completion or timeout, removes the handoff, emits a `HandoffEvent`,
+    /// spawns the lifecycle task that awaits completion or timeout, removes the handoff, emits a `RelayEvent`,
     /// refreshes presentation, and runs `reattach_after_handoff`.
     pub async fn start_handoff(
         self: &Arc<Self>,

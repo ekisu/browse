@@ -190,6 +190,9 @@ async fn fake_extension(port: u16, paths: Paths, profile: &str, seen: Arc<Mutex<
                         created += 1;
                         json!({ "tabId": created })
                     }
+                    "debugger.sendCommand" if params["method"] == "Page.getFrameTree" => json!({"frameTree":{"frame":{"id":"main"}}}),
+                    "debugger.sendCommand" if params["method"] == "Page.createIsolatedWorld" => json!({"executionContextId":7}),
+                    "debugger.sendCommand" if params["method"] == "Runtime.evaluate" => json!({"result":{"value":true}}),
                     "debugger.sendCommand" if params["method"] == "Target.getTargetInfo" => {
                         let tab = params["tabId"].as_i64().unwrap();
                         json!({ "targetInfo": { "targetId": format!("T{tab}"), "type": "page", "url": "about:blank", "title": "", "attached": true } })
@@ -565,7 +568,8 @@ fn mcp_events_streams_non_blocking_handoff_end_to_end() {
     let listed = mcp.request("events/list", json!({ "_meta": meta }));
     assert_eq!(listed["resultType"], "complete", "{listed}");
     let events = listed["events"].as_array().expect("events array");
-    assert_eq!(events.len(), 1, "{listed}");
+    assert_eq!(events.len(), 2, "{listed}");
+    assert_eq!(events[1]["name"], "page.event");
     assert_eq!(events[0]["name"], "handoff.finished");
     assert_eq!(events[0]["delivery"], json!(["push"]));
     assert_eq!(events[0]["inputSchema"]["properties"]["handoffId"]["minLength"], 1, "{listed}");
@@ -588,6 +592,27 @@ fn mcp_events_streams_non_blocking_handoff_end_to_end() {
         json!({ "name": "tabs", "arguments": { "action": "new" }, "_meta": meta }),
     ));
     let tab = opened["tab"].as_i64().unwrap();
+    let subscribed = text(&mcp.request("tools/call", json!({
+        "name":"subscribe","arguments":{"tab":tab,"expression":"({emit}) => {}", "once":true},"_meta":meta
+    })));
+    let sid = subscribed["subscriptionId"].as_str().unwrap();
+    let stream = mcp.send_request("events/stream", json!({
+        "name":"page.event","arguments":{"subscriptionId":sid},"_meta":meta
+    }));
+    assert_eq!(mcp.read_message()["method"], "notifications/events/active");
+    for (context, payload) in [(42, "false".to_string()), (7, "1".repeat(4097)), (7, "true".to_string())] {
+        ext_tx.send(json!({"method":"debugger.event","params":{
+            "tabId":tab,"method":"Runtime.bindingCalled","params":{
+                "name":format!("__browse_{sid}"),"executionContextId":context,"payload":payload
+            }
+        }})).unwrap();
+    }
+    let delivered = mcp.read_message();
+    assert_eq!(delivered["params"]["name"], "page.event", "{delivered}");
+    assert_eq!(delivered["params"]["data"], json!({"tab":tab,"subscriptionId":sid,"data":true}));
+    let complete = mcp.read_message();
+    assert_eq!(complete["id"],stream);
+    assert_eq!(complete["result"]["resultType"],"complete");
     let started = text(&mcp.request(
         "tools/call",
         json!({

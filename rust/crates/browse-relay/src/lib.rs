@@ -30,6 +30,7 @@ mod handshake;
 mod host;
 mod link;
 mod observe;
+mod page_events;
 mod presentation;
 mod relay;
 mod serve;

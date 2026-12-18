@@ -416,8 +416,33 @@ pub fn cancel(key: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Polls `GET /events/handoff` on the running relay for finished handoff events.
-pub fn poll_handoff_events(
+/// One event for hosts that dispatch background command completion to a session.
+/// Wait on relay notifications, without running any additional script in the tab.
+pub fn wait_page(args: &[String]) -> anyhow::Result<i32> {
+    let Some(id) = args.first().filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())) else {
+        anyhow::bail!("Usage: browse wait-page <subscriptionId> [cursor]");
+    };
+    let mut cursor = args.get(1).cloned();
+    if args.len() > 2 || cursor.as_deref().is_some_and(|s| browse_relay::parse_handoff_cursor(s).is_none()) {
+        anyhow::bail!("Expected a cursor returned by subscribe or wait-page");
+    }
+    loop {
+        let response = poll_events(true, cursor.as_deref(), Some(id), None, None, 25_000)?;
+        if let Some(event) = response["events"].get(0) {
+            println!("{}", serde_json::json!({"event":event,"truncated":response["truncated"]}));
+            return Ok(0);
+        }
+        if response["ended"] == true {
+            println!("{}", serde_json::json!({"ended":true}));
+            return Ok(0);
+        }
+        cursor = Some(response["cursor"].as_str().ok_or_else(|| anyhow::anyhow!("Missing relay cursor"))?.to_owned());
+    }
+}
+
+/// Read the relay event buffer, waiting for a notification when the buffer is empty.
+pub fn poll_events(
+    page: bool,
     cursor: Option<&str>,
     handoff_id: Option<&str>,
     tab: Option<i64>,
@@ -429,7 +454,8 @@ pub fn poll_handoff_events(
         query.push(format!("cursor={}", percent_encode(cursor)));
     }
     if let Some(handoff_id) = handoff_id {
-        query.push(format!("handoffId={}", percent_encode(handoff_id)));
+        let key = if page { "subscriptionId" } else { "handoffId" };
+        query.push(format!("{key}={}", percent_encode(handoff_id)));
     }
     if let Some(tab) = tab {
         query.push(format!("tab={tab}"));
@@ -438,7 +464,8 @@ pub fn poll_handoff_events(
         query.push(format!("maxAgeMs={max_age_ms}"));
     }
     query.push(format!("waitMs={wait_ms}"));
-    let path = format!("/events/handoff?{}", query.join("&"));
+    let kind = if page { "page" } else { "handoff" };
+    let path = format!("/events/{kind}?{}", query.join("&"));
     let timeout = Duration::from_millis(wait_ms.saturating_add(10_000));
     authorized("GET", &path, &[], None, Some(timeout))
 }

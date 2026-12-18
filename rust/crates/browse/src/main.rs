@@ -54,6 +54,7 @@ const COMMANDS: &[&str] = &[
     "uninstall",
     "set",
     "restart",
+    "wait-page",
     "pair",
     "extension",
     "firefox",
@@ -114,6 +115,7 @@ SETUP
 
 RUNNING
   serve                       Run the relay in the foreground (agents start it on demand)
+  wait-page <id> [cursor]     Wait for one page.event from subscribe; prints untrusted JSON
   restart                     Restart the relay with this terminal's environment; agent tabs stay open
   mcp                         The MCP server agents run (stdio)
     --tools <plain|execute|all>
@@ -173,6 +175,7 @@ fn main() {
             println!("{VERSION}");
             Ok(0)
         }
+        "wait-page" => relay::wait_page(rest),
         "serve" => serve::run(),
         "mcp" => mcp::run(rest).map(|_| 0),
         "install" => install::install(rest),
